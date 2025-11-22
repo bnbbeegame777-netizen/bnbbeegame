@@ -1,0 +1,363 @@
+/**
+ *Submitted for verification at BscScan.com on 2025-11-18
+*/
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+
+struct Tarif {
+    uint8 life_days;
+    uint8 percent;
+}
+
+struct Deposit {
+    uint8 tarif;
+    uint256 amount;
+    uint256 time;
+}
+
+contract CRYPTOBEEGAME{
+    address public owner;
+
+
+    uint256 public invested;
+    uint256 public withdrawn;
+    uint256 public match_bonus;
+    uint256 public totalUsers;
+    uint256 public timestep = 1 days;
+
+    uint8 constant BONUS_LINES_COUNT = 8;
+    uint16 constant PERCENT_DIVIDER = 1000;
+    uint8[BONUS_LINES_COUNT] public ref_bonuses =[50, 30, 30, 20, 20,10,10,5];
+    uint8[] public refPercentage = [50, 80, 120, 150];
+    uint16[] public directUsers = [5, 25, 100, 500];
+    uint8 public constant adminPer = 10;
+    uint256 public minInvest = 0.1 ether;
+    uint8 public minDirect = 5;
+
+    uint256[] public team_milestones = [
+        10,
+        25,
+        50,
+        150,
+        300,
+        500,
+        1500,
+        3000,
+        3000,
+        15000,
+        30000,
+        50000,
+        150000,
+        300000,
+        500000
+    ];
+    uint256[] public reward_amounts = [
+        0.025 ether,
+        0.05 ether,
+        0.075 ether,
+        0.11 ether,
+        0.16 ether,
+        0.235 ether,
+        0.585 ether,
+        1.16 ether,
+        2.335 ether,
+        4.685 ether,
+        7.81 ether,
+        11.75 ether,
+        19.5 ether,
+        43 ether,
+        78.5 ether
+    ];
+    mapping(uint8 => Tarif) public tarifs;
+
+    // --- per-player storage moved out of a struct into individual mappings ---
+    mapping(address => address) public upline;
+    mapping(address => uint256) public dividends;
+    mapping(address => uint256) public matchBonus; // match_bonus
+    mapping(address => uint256) public lastPayout; // last_payout
+    mapping(address => uint256) public totalInvested;
+    mapping(address => uint256) public totalWithdrawn;
+    mapping(address => uint256) public reward;
+    mapping(address => uint256) public totalMatchBonus;
+    mapping(address => uint256) public totalReward;
+    mapping(address => uint256[8]) public structure;
+    mapping(address => uint256) public direct;
+    mapping(address => uint256) public directCount;
+    mapping(address => uint256) public teamsCount;
+    mapping(address => uint256) public milestoneIndex;
+    mapping(address => bool) public inDirect;
+    // --- deposits and team membership (already moved out) ---
+    mapping(address => Deposit[]) public userDeposits;
+    mapping(address => mapping(address => bool)) public userInTeam;
+    // ------------------------------------------------------------------------
+
+    event Upline(address indexed addr, address indexed upline, uint256 bonus);
+    event NewDeposit(address indexed addr, uint256 amount, uint8 tarif);
+    event MatchPayout(
+        address indexed addr,
+        address indexed from,
+        uint256 amount
+    );
+    event Withdraw(address indexed addr, uint256 amount);
+    event MilestoneAchieved(
+        address indexed upline,
+        uint256 milestoneIndex,
+        uint256 reward
+    );
+
+    constructor(address _owner ) {
+        owner = _owner;
+        
+
+        uint8 tarifPercent = 119;
+        for (uint8 tarifDuration = 7; tarifDuration <= 30; tarifDuration++) {
+            tarifs[tarifDuration] = Tarif(tarifDuration, tarifPercent);
+            tarifPercent += 5;
+        }
+    }
+
+    // helper for awarding milestone (keeps logic out of loops)
+    function _tryAwardMilestone(address _upline) private {
+        uint idx = milestoneIndex[_upline];
+        if (idx < team_milestones.length) {
+            if (teamsCount[_upline] == team_milestones[idx]) {
+                if (directCount[_upline] >= minDirect) {
+                    uint256 rewardAmt = reward_amounts[idx];
+                    totalReward[_upline] += rewardAmt;
+                    reward[_upline] += rewardAmt;
+                    emit MilestoneAchieved(_upline, idx, rewardAmt);
+                }
+                milestoneIndex[_upline] = idx + 1;
+            }
+        }
+    }
+
+    function _payout(address _addr) private {
+        uint256 p = payoutOf(_addr);
+        if (p > 0) {
+            lastPayout[_addr] = block.timestamp;
+            dividends[_addr] += p;
+        }
+    }
+
+    function _refPayout(address _addr, uint256 _amount) private {
+        address up = upline[_addr];
+        for (uint8 i = 0; i < ref_bonuses.length; i++) {
+            if (up == address(0)) break;
+            uint256 bonus;
+            if (i == 0) {
+                uint8 refPer = getReferralPercentage(direct[up]);
+                bonus = (_amount * refPer) / PERCENT_DIVIDER;
+            } else {
+                bonus = (_amount * ref_bonuses[i]) / PERCENT_DIVIDER;
+            }
+
+            matchBonus[up] += bonus;
+            totalMatchBonus[up] += bonus;
+            match_bonus += bonus;
+
+            emit MatchPayout(up, _addr, bonus);
+
+            up = upline[up];
+        }
+    }
+
+    function _setUpline(
+        address _addr,
+        address _upline,
+        uint256 _amount
+    ) private {
+        if (upline[_addr] == address(0) && _addr != owner) {
+            if (userDeposits[_upline].length == 0) {
+                _upline = owner;
+            }
+
+            upline[_addr] = _upline;
+            direct[_upline]++;
+
+            emit Upline(_addr, _upline, _amount / 100);
+
+            for (uint8 i = 0; i < BONUS_LINES_COUNT; i++) {
+                structure[_upline][i]++;
+
+                _upline = upline[_upline];
+
+                if (_upline == address(0)) break;
+            }
+        }
+    }
+
+    function incrementUplineTeamCount(address _addr) private {
+        address up = upline[_addr];
+
+        for (uint8 i = 0; i <= 30; i++) {
+            if (up == address(0)) break;
+
+            if (totalInvested[up] >= minInvest) {
+                if (!userInTeam[up][_addr] && up != address(0)) {
+                    if (i == 0 && !inDirect[_addr]) {
+                        inDirect[_addr] = true;
+                        directCount[up]++;
+                    }
+                    userInTeam[up][_addr] = true;
+                    teamsCount[up]++;
+
+                    _tryAwardMilestone(up);
+                } else {
+                    break;
+                }
+            }
+            up = upline[up];
+        }
+    }
+
+    function deposit(uint8 _tarif, address _upline) external payable {
+        require(tarifs[_tarif].life_days > 0, "Tarif not found");
+        require(msg.value >= 0.005 ether, "Minimum deposit amount is 0.005 BNB");
+
+        if (userDeposits[msg.sender].length == 0) totalUsers++;
+
+        require(userDeposits[msg.sender].length < 100, "Max 100 deposits per address");
+
+        _setUpline(msg.sender, _upline, msg.value);
+
+        userDeposits[msg.sender].push(
+            Deposit({tarif: _tarif, amount: msg.value, time: block.timestamp})
+        );
+
+        totalInvested[msg.sender] += msg.value;
+        invested += msg.value;
+
+        uint256 amt = totalInvested[msg.sender];
+
+        if (amt >= minInvest) {
+            incrementUplineTeamCount(msg.sender);
+        }
+
+        _refPayout(msg.sender, msg.value);
+
+        uint256 val = (msg.value * adminPer) / 100;
+        payable(owner).transfer(val);
+        
+
+        emit NewDeposit(msg.sender, msg.value, _tarif);
+    }
+
+    function withdraw() external {
+        _payout(msg.sender);
+
+        require(dividends[msg.sender] > 0 || matchBonus[msg.sender] > 0 || reward[msg.sender] > 0, "Zero amount");
+
+        uint256 amount = dividends[msg.sender] + matchBonus[msg.sender] + reward[msg.sender];
+
+        dividends[msg.sender] = 0;
+        matchBonus[msg.sender] = 0;
+        reward[msg.sender] = 0;
+
+        totalWithdrawn[msg.sender] += amount;
+        withdrawn += amount;
+
+        
+        payable(msg.sender).transfer(amount);
+
+        emit Withdraw(msg.sender, amount);
+    }
+
+    function payoutOf(address _addr) public view returns (uint256 value) {
+        uint256 len = userDeposits[_addr].length;
+        uint256 lp = lastPayout[_addr];
+        for (uint256 i = 0; i < len; i++) {
+            Deposit storage dep = userDeposits[_addr][i];
+            Tarif storage tarif = tarifs[dep.tarif];
+
+            uint256 time_end = dep.time + tarif.life_days * timestep;
+            uint256 from = lp > dep.time ? lp : dep.time;
+            uint256 to = block.timestamp > time_end ? time_end : block.timestamp;
+
+            if (from < to) {
+                value += (dep.amount * (to - from) * tarif.percent) / (tarif.life_days * timestep * 100);
+            }
+        }
+        return value;
+    }
+
+    function getReferralPercentage(uint userDirectCount) public view returns (uint8) {
+        uint i = directUsers.length;
+        while (i > 0) {
+            if (userDirectCount >= directUsers[i - 1]) {
+                return refPercentage[i - 1];
+            }
+            i--;
+        }
+        return refPercentage[0];
+    }
+
+    // Replacements for the previous big userInfoBasic to avoid stack pressure:
+
+    // Returns the immediate withdrawable amount (payout + stored balances)
+    function getForWithdraw(address _addr) external view returns (uint256) {
+        uint256 p = payoutOf(_addr);
+        return p + dividends[_addr] + matchBonus[_addr] + reward[_addr];
+    }
+
+    // Returns investment / withdrawal / match / reward totals
+    function getTotals(address _addr)
+        external
+        view
+        returns (
+            uint256 _total_invested,
+            uint256 _total_withdrawn,
+            uint256 _total_match_bonus,
+            uint256 _total_reward
+        )
+    {
+        return (
+            totalInvested[_addr],
+            totalWithdrawn[_addr],
+            totalMatchBonus[_addr],
+            totalReward[_addr]
+        );
+    }
+
+    // Returns counts and milestone index: direct_count, teams_count, milestoneIndex
+    function getCounts(address _addr)
+        external
+        view
+        returns (
+            uint256 _direct_count,
+            uint256 _teams_count,
+            uint256 _milestoneIndex
+        )
+    {
+        return (directCount[_addr], teamsCount[_addr], milestoneIndex[_addr]);
+    }
+
+    function userStructure(address _addr) external view returns (uint256[BONUS_LINES_COUNT] memory) {
+        return structure[_addr];
+    }
+
+    function contractInfo()
+        external
+        view
+        returns (
+            uint256 _invested,
+            uint256 _withdrawn,
+            uint256 _match_bonus,
+            uint256 _totalUsers
+        )
+    {
+        return (invested, withdrawn, match_bonus, totalUsers);
+    }
+
+    function getUserDeposits(address _user) external view returns (Deposit[] memory) {
+        Deposit[] storage deps = userDeposits[_user];
+        Deposit[] memory deposits = new Deposit[](deps.length);
+        for (uint256 i = 0; i < deps.length; i++) {
+            deposits[i] = deps[i];
+        }
+        return deposits;
+    }
+
+    receive() external payable {}
+}
